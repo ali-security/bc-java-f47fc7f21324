@@ -4,6 +4,7 @@ import java.io.IOException;
 import java.math.BigInteger;
 
 import org.bouncycastle.util.Arrays;
+import org.bouncycastle.util.Properties;
 
 /**
  * Class representing the ASN.1 INTEGER type.
@@ -89,7 +90,36 @@ public class ASN1Integer
 
     ASN1Integer(byte[] bytes, boolean clone)
     {
+        // some encoders (e.g. Apache Http Client 4.5.2) generate invalid integer values with
+        // redundant leading bytes - these can only be accepted by explicitly setting the override.
+        if (isMalformed(bytes) && !Properties.isOverrideSet("org.bouncycastle.asn1.allow_unsafe_integer"))
+        {
+            throw new IllegalArgumentException("malformed integer");
+        }
         this.bytes = (clone) ? Arrays.clone(bytes) : bytes;
+    }
+
+    /**
+     * Apply the correct validation for an INTEGER primitive following the BER rules.
+     *
+     * @param bytes The raw encoding of the integer.
+     * @return true if the input fails this validation.
+     */
+    static boolean isMalformed(byte[] bytes)
+    {
+        if (bytes.length > 1)
+        {
+            if (bytes[0] == 0 && (bytes[1] & 0x80) == 0)
+            {
+                return true;
+            }
+            if (bytes[0] == (byte)0xff && (bytes[1] & 0x80) != 0)
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     public BigInteger getValue()
