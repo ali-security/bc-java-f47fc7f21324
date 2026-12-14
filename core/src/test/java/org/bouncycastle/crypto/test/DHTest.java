@@ -4,17 +4,33 @@ import java.math.BigInteger;
 import java.security.SecureRandom;
 
 import org.bouncycastle.crypto.AsymmetricCipherKeyPair;
+import org.bouncycastle.crypto.AsymmetricCipherKeyPairGenerator;
+import org.bouncycastle.crypto.BasicAgreement;
+import org.bouncycastle.crypto.CipherParameters;
+import org.bouncycastle.crypto.InvalidCipherTextException;
+import org.bouncycastle.crypto.KeyEncoder;
+import org.bouncycastle.crypto.KeyGenerationParameters;
 import org.bouncycastle.crypto.agreement.DHAgreement;
 import org.bouncycastle.crypto.agreement.DHBasicAgreement;
 import org.bouncycastle.crypto.agreement.DHStandardGroups;
+import org.bouncycastle.crypto.digests.SHA1Digest;
+import org.bouncycastle.crypto.engines.IESEngine;
 import org.bouncycastle.crypto.generators.DHBasicKeyPairGenerator;
 import org.bouncycastle.crypto.generators.DHKeyPairGenerator;
 import org.bouncycastle.crypto.generators.DHParametersGenerator;
+import org.bouncycastle.crypto.generators.EphemeralKeyPairGenerator;
+import org.bouncycastle.crypto.generators.KDF2BytesGenerator;
+import org.bouncycastle.crypto.macs.HMac;
+import org.bouncycastle.crypto.params.AsymmetricKeyParameter;
 import org.bouncycastle.crypto.params.DHKeyGenerationParameters;
 import org.bouncycastle.crypto.params.DHParameters;
 import org.bouncycastle.crypto.params.DHPrivateKeyParameters;
 import org.bouncycastle.crypto.params.DHPublicKeyParameters;
+import org.bouncycastle.crypto.params.IESParameters;
 import org.bouncycastle.crypto.params.ParametersWithRandom;
+import org.bouncycastle.crypto.parsers.DHIESPublicKeyParser;
+import org.bouncycastle.util.BigIntegers;
+import org.bouncycastle.util.encoders.Hex;
 import org.bouncycastle.util.test.SimpleTest;
 
 public class DHTest
@@ -407,6 +423,211 @@ public class DHTest
         }
     }
 
+    private DHParameters getGroup14WithQ()
+    {
+        DHParameters group14 = DHStandardGroups.rfc3526_2048;
+        BigInteger q = group14.getP().subtract(BigInteger.valueOf(1)).shiftRight(1);
+
+        return new DHParameters(group14.getP(), group14.getG(), q);
+    }
+
+    private void testPublicKeyValidation()
+    {
+        DHParameters dhParams = new DHParameters(p512, g512);
+        BigInteger p = dhParams.getP();
+        BigInteger one = BigInteger.valueOf(1);
+        BigInteger two = BigInteger.valueOf(2);
+
+        try
+        {
+            new DHPublicKeyParameters(null, dhParams);
+            fail("DHPublicKeyParameters accepted null y");
+        }
+        catch (NullPointerException e)
+        {
+            // expected
+        }
+
+        // without q only the [2, p-2] range check can be applied - these values all have order 1 or 2
+        // (or are not group elements at all) and would reveal the other party's private key bits.
+        BigInteger[] weakValues = new BigInteger[]{ BigInteger.valueOf(0), one, p.subtract(one), p, p.add(one), one.negate() };
+        for (int i = 0; i != weakValues.length; i++)
+        {
+            try
+            {
+                new DHPublicKeyParameters(weakValues[i], dhParams);
+                fail("DHPublicKeyParameters accepted weak public value " + weakValues[i]);
+            }
+            catch (IllegalArgumentException e)
+            {
+                isTrue("wrong message: " + e.getMessage(), "invalid DH public key".equals(e.getMessage()));
+            }
+        }
+
+        // the bounds of the range are still valid
+        new DHPublicKeyParameters(two, dhParams);
+        new DHPublicKeyParameters(p.subtract(two), dhParams);
+
+        // with q, the range check still applies (1 is in the order-q subgroup, but has order 1)...
+        DHParameters groupParams = getGroup14WithQ();
+
+        try
+        {
+            new DHPublicKeyParameters(one, groupParams);
+            fail("DHPublicKeyParameters accepted 1 with q");
+        }
+        catch (IllegalArgumentException e)
+        {
+            isTrue("wrong message: " + e.getMessage(), "invalid DH public key".equals(e.getMessage()));
+        }
+
+        // ...and an in-range value outside the order-q subgroup is rejected (p-2 is a quadratic non-residue here).
+        try
+        {
+            new DHPublicKeyParameters(groupParams.getP().subtract(two), groupParams);
+            fail("DHPublicKeyParameters accepted out-of-subgroup public value");
+        }
+        catch (IllegalArgumentException e)
+        {
+            isTrue("wrong message: " + e.getMessage(), "Y value does not appear to be in correct group".equals(e.getMessage()));
+        }
+
+        new DHPublicKeyParameters(groupParams.getG(), groupParams);
+    }
+
+    private void testBasicAgreementSharedKeyOne()
+    {
+        DHKeyPairGenerator kpGen = getDHKeyPairGenerator(g512, p512);
+        DHPrivateKeyParameters priv = (DHPrivateKeyParameters)kpGen.generateKeyPair().getPrivate();
+        DHParameters dhParams = priv.getParameters();
+        BigInteger one = BigInteger.valueOf(1);
+
+        DHBasicAgreement agreement = new DHBasicAgreement();
+
+        // y = 1 always gives a shared key of 1. DHWeakPubKey bypasses construction-time validation.
+        agreement.init(priv);
+        try
+        {
+            agreement.calculateAgreement(new DHWeakPubKey(one, dhParams));
+            fail("DHBasicAgreement accepted shared key of 1");
+        }
+        catch (IllegalStateException e)
+        {
+            isTrue("wrong message: " + e.getMessage(), "Shared key can't be 1".equals(e.getMessage()));
+        }
+
+        // p-1 has order 2: the shared key is 1 exactly when the private key is even, leaking x mod 2.
+        agreement.init(new DHPrivateKeyParameters(priv.getX().clearBit(0), dhParams));
+        try
+        {
+            agreement.calculateAgreement(new DHWeakPubKey(dhParams.getP().subtract(one), dhParams));
+            fail("DHBasicAgreement accepted order 2 public key");
+        }
+        catch (IllegalStateException e)
+        {
+            isTrue("wrong message: " + e.getMessage(), "Shared key can't be 1".equals(e.getMessage()));
+        }
+
+        // a valid public key still cannot produce a shared key of 1: g has order q, so use x = q.
+        DHParameters groupParams = getGroup14WithQ();
+
+        agreement.init(new DHPrivateKeyParameters(groupParams.getQ(), groupParams));
+        try
+        {
+            agreement.calculateAgreement(new DHPublicKeyParameters(groupParams.getG(), groupParams));
+            fail("DHBasicAgreement accepted shared key of 1 from valid public key");
+        }
+        catch (IllegalStateException e)
+        {
+            isTrue("wrong message: " + e.getMessage(), "Shared key can't be 1".equals(e.getMessage()));
+        }
+    }
+
+    private void testIESWeakEphemeralKey()
+    {
+        DHKeyPairGenerator kpGen = getDHKeyPairGenerator(g512, p512);
+        DHPrivateKeyParameters priv = (DHPrivateKeyParameters)kpGen.generateKeyPair().getPrivate();
+        DHParameters dhParams = priv.getParameters();
+        BigInteger p = dhParams.getP();
+        BigInteger zero = BigInteger.valueOf(0);
+        BigInteger one = BigInteger.valueOf(1);
+
+        // the recipient's static key - made even so the order 2 value p-1 also has a predictable result.
+        DHPrivateKeyParameters recipientPriv = new DHPrivateKeyParameters(priv.getX().clearBit(0), dhParams);
+        DHPublicKeyParameters recipientPub = new DHPublicKeyParameters(dhParams.getG().modPow(recipientPriv.getX(), p), dhParams);
+
+        IESParameters iesParams = new IESParameters(
+            Hex.decode("202122232425262728292a2b2c2d2e2f"), Hex.decode("303132333435363738393a3b3c3d3e3f"), 128);
+        byte[] message = Hex.decode("0102030405060708090a0b0c0d0e0f10111213141516");
+
+        // control: an attacker who really knows the shared value produces a ciphertext the recipient accepts.
+        AsymmetricCipherKeyPair ephPair = kpGen.generateKeyPair();
+        BigInteger ephZ = recipientPub.getY().modPow(((DHPrivateKeyParameters)ephPair.getPrivate()).getX(), p);
+        byte[] valid = forgeIESMessage(recipientPub, ephPair.getPublic(), ephZ, iesParams, message);
+
+        try
+        {
+            if (!areEqual(message, decryptIESMessage(recipientPriv, iesParams, valid)))
+            {
+                fail("IES control message decryption failed");
+            }
+        }
+        catch (InvalidCipherTextException e)
+        {
+            fail("IES control message rejected: " + e.getMessage(), e);
+        }
+
+        // an attacker sending a weak ephemeral key knows the "shared" value without knowing the recipient's
+        // private key: 0 and p give 0, 1 and p+1 give 1, and p-1 gives 1 for an even private key - so every
+        // accepted message is a decryption oracle on the recipient's static private key.
+        BigInteger[] weakY = new BigInteger[]{ zero, one, p.subtract(one), p, p.add(one) };
+        BigInteger[] knownZ = new BigInteger[]{ zero, one, one, zero, one };
+
+        for (int i = 0; i != weakY.length; i++)
+        {
+            byte[] forged = forgeIESMessage(recipientPub, new DHWeakPubKey(weakY[i], dhParams), knownZ[i], iesParams, message);
+
+            try
+            {
+                decryptIESMessage(recipientPriv, iesParams, forged);
+                fail("IESEngine accepted weak ephemeral public key " + weakY[i]);
+            }
+            catch (InvalidCipherTextException e)
+            {
+                isTrue("wrong message: " + e.getMessage(), e.getMessage().startsWith("unable to recover ephemeral public key"));
+            }
+        }
+    }
+
+    private byte[] forgeIESMessage(DHPublicKeyParameters recipientPub, AsymmetricKeyParameter ephPub, BigInteger z, IESParameters iesParams, byte[] message)
+    {
+        int fieldSize = (recipientPub.getParameters().getP().bitLength() + 7) / 8;
+
+        IESEngine engine = new IESEngine(new FixedAgreement(z, fieldSize), new KDF2BytesGenerator(new SHA1Digest()), new HMac(new SHA1Digest()));
+
+        engine.init(recipientPub, iesParams, new EphemeralKeyPairGenerator(new FixedKeyPairGenerator(ephPub), new DHKeyEncoder(fieldSize)));
+
+        try
+        {
+            return engine.processBlock(message, 0, message.length);
+        }
+        catch (InvalidCipherTextException e)
+        {
+            fail("unable to create IES message: " + e.getMessage(), e);
+            return null;
+        }
+    }
+
+    private byte[] decryptIESMessage(DHPrivateKeyParameters recipientPriv, IESParameters iesParams, byte[] cipherText)
+        throws InvalidCipherTextException
+    {
+        IESEngine engine = new IESEngine(new DHBasicAgreement(), new KDF2BytesGenerator(new SHA1Digest()), new HMac(new SHA1Digest()));
+
+        engine.init(recipientPriv, iesParams, new DHIESPublicKeyParser(recipientPriv.getParameters()));
+
+        return engine.processBlock(cipherText, 0, cipherText.length);
+    }
+
     public void performTest()
     {
         testDHBasic(512, 0, g512, p512);
@@ -424,6 +645,12 @@ public class DHTest
         testBounds();
 
         testMaliciousMessage();
+
+        testPublicKeyValidation();
+
+        testBasicAgreementSharedKeyOne();
+
+        testIESWeakEphemeralKey();
 
         //
         // generation test.
@@ -522,6 +749,73 @@ public class DHTest
         public BigInteger getY()
         {
             return weakY;
+        }
+    }
+
+    /**
+     * Agreement for the sending side of a forged IES message - returns a shared value the attacker
+     * already knows rather than computing one.
+     */
+    private static class FixedAgreement
+        implements BasicAgreement
+    {
+        private final BigInteger z;
+        private final int fieldSize;
+
+        FixedAgreement(BigInteger z, int fieldSize)
+        {
+            this.z = z;
+            this.fieldSize = fieldSize;
+        }
+
+        public void init(CipherParameters param)
+        {
+        }
+
+        public int getFieldSize()
+        {
+            return fieldSize;
+        }
+
+        public BigInteger calculateAgreement(CipherParameters pubKey)
+        {
+            return z;
+        }
+    }
+
+    private static class FixedKeyPairGenerator
+        implements AsymmetricCipherKeyPairGenerator
+    {
+        private final AsymmetricKeyParameter pub;
+
+        FixedKeyPairGenerator(AsymmetricKeyParameter pub)
+        {
+            this.pub = pub;
+        }
+
+        public void init(KeyGenerationParameters param)
+        {
+        }
+
+        public AsymmetricCipherKeyPair generateKeyPair()
+        {
+            return new AsymmetricCipherKeyPair(pub, new DHPrivateKeyParameters(BigInteger.valueOf(2), ((DHPublicKeyParameters)pub).getParameters()));
+        }
+    }
+
+    private static class DHKeyEncoder
+        implements KeyEncoder
+    {
+        private final int fieldSize;
+
+        DHKeyEncoder(int fieldSize)
+        {
+            this.fieldSize = fieldSize;
+        }
+
+        public byte[] getEncoded(AsymmetricKeyParameter keyParameter)
+        {
+            return BigIntegers.asUnsignedByteArray(fieldSize, ((DHPublicKeyParameters)keyParameter).getY());
         }
     }
 }

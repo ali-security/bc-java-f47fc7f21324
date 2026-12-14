@@ -7,10 +7,13 @@ import java.io.ObjectOutputStream;
 import java.math.BigInteger;
 import java.security.AlgorithmParameterGenerator;
 import java.security.AlgorithmParameters;
+import java.security.InvalidKeyException;
 import java.security.Key;
 import java.security.KeyFactory;
 import java.security.KeyPair;
 import java.security.KeyPairGenerator;
+import java.security.PrivateKey;
+import java.security.PublicKey;
 import java.security.SecureRandom;
 import java.security.Security;
 import java.security.interfaces.ECPrivateKey;
@@ -32,6 +35,8 @@ import javax.crypto.spec.DHPrivateKeySpec;
 import javax.crypto.spec.DHPublicKeySpec;
 
 import org.bouncycastle.asn1.pkcs.PKCSObjectIdentifiers;
+import org.bouncycastle.crypto.agreement.DHStandardGroups;
+import org.bouncycastle.crypto.params.DHParameters;
 import org.bouncycastle.jcajce.provider.config.ConfigurableProvider;
 import org.bouncycastle.jce.ECNamedCurveTable;
 import org.bouncycastle.jce.ECPointUtil;
@@ -814,6 +819,58 @@ public class DHTest
         }
     }
 
+    private void testSubgroupConfinement()
+        throws Exception
+    {
+        DHParameters parameters = DHStandardGroups.rfc3526_2048;
+
+        BigInteger p = parameters.getP(), g = parameters.getG();
+        BigInteger one = BigInteger.valueOf(1);
+
+        KeyPairGenerator keyGen = KeyPairGenerator.getInstance("DH", "BC");
+        keyGen.initialize(new DHParameterSpec(p, g), new SecureRandom());
+        KeyPair kp = keyGen.generateKeyPair();
+        PrivateKey priv = kp.getPrivate();
+
+        KeyFactory keyFactory = KeyFactory.getInstance("DH", "BC");
+        KeyAgreement ka = KeyAgreement.getInstance("DH", "BC");
+
+        // elements of order 1 or 2 (or not group elements at all) would reveal bits of a static private key
+        BigInteger[] weakPublicKeys = { BigInteger.valueOf(0), one, p.subtract(one), p,
+            p.add(one), one.negate() };
+        for (int i = 0; i != weakPublicKeys.length; i++)
+        {
+            PublicKey weakPub = keyFactory.generatePublic(new DHPublicKeySpec(weakPublicKeys[i], p, g));
+
+            ka.init(priv);
+            try
+            {
+                ka.doPhase(weakPub, true);
+
+                fail("Generated secret with weak public key " + weakPublicKeys[i]);
+            }
+            catch (InvalidKeyException e)
+            {
+                isTrue("wrong message: " + e.getMessage(), "Invalid DH PublicKey".equals(e.getMessage()));
+            }
+        }
+
+        // g has order q = (p-1)/2, so a private value of q gives a shared key of 1 for an in-range public key
+        BigInteger q = p.subtract(one).shiftRight(1);
+
+        ka.init(keyFactory.generatePrivate(new DHPrivateKeySpec(q, p, g)));
+        try
+        {
+            ka.doPhase(keyFactory.generatePublic(new DHPublicKeySpec(g, p, g)), true);
+
+            fail("Generated secret of 1");
+        }
+        catch (InvalidKeyException e)
+        {
+            isTrue("wrong message: " + e.getMessage(), "Shared key can't be 1".equals(e.getMessage()));
+        }
+    }
+
     private void testEnc()
         throws Exception
     {
@@ -983,6 +1040,7 @@ public class DHTest
         testInitialise();
         testSmallSecret();
         testConfig();
+        testSubgroupConfinement();
     }
 
     public static void main(
