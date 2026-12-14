@@ -9,6 +9,7 @@ import org.bouncycastle.crypto.Digest;
 import org.bouncycastle.crypto.InvalidCipherTextException;
 import org.bouncycastle.crypto.digests.SHA1Digest;
 import org.bouncycastle.crypto.params.ParametersWithRandom;
+import org.bouncycastle.util.Arrays;
 
 /**
  * Optimal Asymmetric Encryption Padding (OAEP) - see PKCS 1 V 2.
@@ -212,27 +213,23 @@ public class OAEPEncoding
         throws InvalidCipherTextException
     {
         byte[]  data = engine.processBlock(in, inOff, inLen);
-        byte[]  block;
+        byte[]  block = new byte[engine.getOutputBlockSize()];
 
         //
         // as we may have zeros in our leading bytes for the block we produced
         // on encryption, we need to make sure our decrypted block comes back
         // the same size.
         //
-        if (data.length < engine.getOutputBlockSize())
-        {
-            block = new byte[engine.getOutputBlockSize()];
+        boolean wrongData = (block.length < (2 * defHash.length) + 1);
 
+        if (data.length <= block.length)
+        {
             System.arraycopy(data, 0, block, block.length - data.length, data.length);
         }
         else
         {
-            block = data;
-        }
-
-        if (block.length < (2 * defHash.length) + 1)
-        {
-            throw new InvalidCipherTextException("data too short");
+            System.arraycopy(data, 0, block, 0, block.length);
+            wrongData = true;
         }
 
         //
@@ -270,30 +267,34 @@ public class OAEPEncoding
             }
         }
 
-        if (defHashWrong)
-        {
-            throw new InvalidCipherTextException("data hash wrong");
-        }
-
         //
         // find the data block
         //
-        int start;
+        int start = block.length;
 
-        for (start = 2 * defHash.length; start != block.length; start++)
+        for (int index = 2 * defHash.length; index != block.length; index++)
         {
-            if (block[start] != 0)
+            if (block[index] != 0 & start == block.length)
             {
-                break;
+                start = index;
             }
         }
 
-        if (start > (block.length - 1) || block[start] != 1)
-        {
-            throw new InvalidCipherTextException("data start wrong " + start);
-        }
+        //
+        // start is block.length if no non-zero octet follows the hash - mask the index
+        // used for the separator check down to 0 in that case so the block is rejected
+        // like any other (dataStartWrong is already set) instead of reading past its end.
+        //
+        int separator = start & ((start - block.length) >> 31);
+        boolean dataStartWrong = (start > (block.length - 1) | block[separator] != 1);
 
         start++;
+
+        if (defHashWrong | wrongData | dataStartWrong)
+        {
+            Arrays.fill(block, (byte)0);
+            throw new InvalidCipherTextException("data wrong");
+        }
 
         //
         // extract the data block
